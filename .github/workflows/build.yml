@@ -1,0 +1,421 @@
+name: Build OpenWrt
+
+# 纯净 OpenWrt 源码编译：官方 25.12 + 自定义软件包
+# 本仓库只编译 X86（x86），设备参数见 config/devices.json
+# 内核：除 H68K 设备支持补丁与 SONiC fullcone 外不做任何改动
+#
+# 步骤里的复杂逻辑都放在 scripts/ 下，本地可用同样的命令复现：
+#   scripts/doctor.sh                                   静态自检（不需要源码树）
+#   scripts/check-devices.sh                            设备矩阵 ↔ 设备配置
+#   scripts/lint-config.sh                              配置 lint
+#   scripts/fetch-packages.sh openwrt                   克隆上游包
+#   scripts/patch-fullcone.sh openwrt patches/fullcone  fullcone 补丁
+#   scripts/patch-h68k.sh openwrt patches/h68k          H68K 设备补丁
+#   scripts/setup-device.sh openwrt x86                 默认 IP / 主机名
+#   scripts/check-packages.sh openwrt x86               包是否真的进了 .config
+#   scripts/build.sh openwrt                            编译 + 失败定位
+#   scripts/collect-artifacts.sh openwrt x86 x86/64 out 收集产物
+#
+# 两层缓存（都只用 Actions cache，总量 10GB）：
+#   staging_dir/host*、tool*  三份约 1.2GB，工具链与 host 工具
+#   openwrt/.ccache           三份，各限 2G，编译对象（见 config/base.config）
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "OpenWrt 版本（如 25.12.6；留空=最新 25.12.x）"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "构建完成后发布到 Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  # 删旧 ccache 缓存条目要用（GitHub 不允许覆盖同名 cache，只能先删再写）
+  actions: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    name: 解析版本
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - name: 检出本仓库
+        uses: actions/checkout@v7
+
+      - name: 解析 OpenWrt 版本
+        id: v
+        run: |
+          req="${{ inputs.version }}"
+          [ -n "$req" ] || req="25.12"
+          if [[ "$req" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            ver="$req"
+          else
+            ver=$(curl -fsSL --retry 3 https://downloads.openwrt.org/releases/ \
+              | grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/"' | sed 's/href="//;s#/##;s/"//' \
+              | grep -E "^${req//./\\.}\." | sort -V | tail -n 1)
+          fi
+          [ -n "$ver" ] || { echo "ERROR: 无法解析版本 $req" >&2; exit 1; }
+          echo "使用 OpenWrt v${ver}"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+
+  build:
+    name: Build X86
+    needs: setup
+    runs-on: ubuntu-24.04
+    # 355 而不是 350：首轮 ccache 未命中时，写缓存本身会把编译拖慢 3~8%，
+    # 最长的一轮已接近 320 分钟，这点余量是留给慢轮的（GitHub 硬上限 360）。
+    timeout-minutes: 355
+    env:
+      # 上限怎么定的：ccache 的访问模式是「每轮从工具链编到包，顺序基本相同」，
+      # 典型的循环引用。LRU 在这种模式下如果装不下整个工作集就会接近 0 命中
+      # （2G 时实测 12%，Cleanups 6606 次，等于白写 1.9G）。
+      # 单设备仓库用不到共享配额，5G 按缓存工作集与构建卷容量折中；
+      # 若构建中途报 No space left on device，优先降这个值。
+      CCACHE_MAXSIZE: 5G
+      # 默认 limit_multiple=0.8：超限时只裁到 80%，等于永远只用得到 4G。
+      # 0.95 换回 15% 有效容量，又留了 5% 缓冲避免反复触发清理。
+      CCACHE_LIMIT_MULTIPLE: "0.95"
+      # 默认 compiler_check=mtime：工具链每次在 CI 里现编，gcc 的 mtime 每轮都变，
+      # 一次命中不了就等于全量失效。content 改成按编译器内容哈希，让 ccache 的
+      # 有效性不再依赖「工具链缓存这一轮是否命中」，代价是每轮多几秒哈希。
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      # 必须先于 checkout：这个 action 会清空工作区
+      - name: 清理磁盘
+        uses: smallprogram/maximize-build-space@16007771e4642069097fc3e7444638474e5db178
+        with:
+          root-reserve-mb: 5120
+          temp-reserve-mb: 4096
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+
+      - name: 检出本仓库
+        uses: actions/checkout@v7
+
+      - name: 安装编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          printf 'tries = 5\nwaitretry = 5\ntimeout = 30\nretry-connrefused = on\n' > ~/.wgetrc
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex \
+            g++-multilib gawk gcc-multilib genisoimage gettext git help2man intltool \
+            libelf-dev libncurses-dev libssl-dev libtool libxml-parser-perl lld \
+            llvm make ncurses-term ninja-build patch pkg-config python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools \
+            subversion swig time uglifyjs unzip upx-ucl wget xz-utils zip zlib1g-dev zstd
+
+      - name: 准备 BPF 宿主工具链
+        # dae / daed 会 include bpf.mk，USE_LLVM_HOST 模式下它按「不带版本号」的
+        # clang / llc / opt / llvm-dis / llvm-strip 去 PATH 里找（见 include/bpf.mk 的
+        # find-llvm-tool），而 Ubuntu 默认只装带版本号的（clang-18、llc-18…）。
+        # 这里把实际 LLVM 目录里的工具软链到 /usr/local/bin；缺任何一个，dae/daed 编
+        # eBPF 时都会失败。
+        run: |
+          set -euo pipefail
+          llvm_bin="$(dirname "$(readlink -f "$(command -v clang)")")"
+          echo "LLVM 工具目录: $llvm_bin"
+          linked=0
+          for t in clang llc opt llvm-dis llvm-strip llvm-ar llvm-nm llvm-objcopy llvm-ranlib; do
+            if [ -x "$llvm_bin/$t" ]; then
+              sudo ln -sf "$llvm_bin/$t" "/usr/local/bin/$t"
+              linked=$((linked + 1))
+            fi
+          done
+          echo "已建立 $linked 个软链"
+          clang --version | head -1
+          for t in llc opt llvm-dis llvm-strip; do
+            command -v "$t" >/dev/null 2>&1 || echo "::warning::BPF 工具链缺少 $t，dae/daed 编译可能失败"
+          done
+
+      - name: 克隆 OpenWrt 源码（官方）
+        run: |
+          git clone -q --depth 1 -b "v${{ needs.setup.outputs.version }}" \
+            https://github.com/openwrt/openwrt.git openwrt
+          cd openwrt
+          echo "源码 commit: $(git rev-parse --short HEAD)"
+          echo "SRC_HASH=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: 更新 feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 引入自定义软件包
+        run: bash scripts/fetch-packages.sh openwrt
+
+      - name: SONiC fullcone NAT 补丁
+        # 必须晚于 feeds install（LuCI 补丁要落到 feeds/luci/applications/luci-app-firewall/），
+        # 且早于 make download（libnftnl 补丁带着 PKG_FIXUP:=autoreconf 重新生成构建系统）
+        run: bash scripts/patch-fullcone.sh openwrt "$PWD/patches/fullcone"
+
+      - name: 应用配置
+        run: |
+          cd openwrt
+          cat ../config/base.config "../config/x86.config" > .config
+          bash ../scripts/setup-device.sh . "x86"
+          cp .config .config.requested
+          make defconfig
+
+      - name: 恢复编译缓存
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: x86-${{ env.SRC_HASH }}
+          restore-keys: |
+            x86-
+
+      - name: 恢复 host 工具 stamp
+        id: hstamp
+        uses: actions/cache/restore@v6
+        with:
+          # host 工具的 stamp 不在 staging_dir 里。include/host-build.mk 把
+          #   HOST_STAMP_PREPARED   = $(HOST_BUILD_DIR)/.prepared<md5>
+          #   HOST_STAMP_CONFIGURED = $(HOST_BUILD_DIR)/.configured
+          #   HOST_STAMP_BUILT      = $(HOST_BUILD_DIR)/.built
+          # 三个都放在 build_dir/host/<包>/，只有 .installed 落在
+          # staging_dir/host/stamp/。所以只缓存 staging_dir 时，make 看到的是
+          # 「装好了、但没编过」，tools/ 会整段重编 —— 实测 21 分钟，cmake 一个
+          # 就占 6.8 分钟。工具链 gcc/binutils 不受影响（日志里没有 toolchain
+          # 编译段，它走的是 staging 里的 stamp）。
+          # 这里只补 stamp 文件本身，不缓存整个 build_dir：体积可忽略，而且
+          # .prepared 文件名里带着源码依赖的 md5，改了工具源码时名字对不上，
+          # 会自动重编，不会拿旧 stamp 蒙混。
+          path: |
+            openwrt/build_dir/host/*/.prepared*
+            openwrt/build_dir/host/*/.configured*
+            openwrt/build_dir/host/*/.built*
+          key: x86-hstamp-${{ env.SRC_HASH }}-${{ github.run_id }}
+          restore-keys: |
+            x86-hstamp-${{ env.SRC_HASH }}-
+
+      - name: 激活缓存的工具链
+        # 缓存恢复后必须刷新 stamp 时间戳，否则 make 认为 host/工具链未安装而重编
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: |
+          # 别写成嵌套 `find ... -exec find {} ... -exec touch {} + \;`：-exec ... + 只允许
+          # 一个 {}，GNU find 会直接报错并返回 1
+          find openwrt/staging_dir -type f -path "*/stamp/*" -not -path "*target*" -exec touch {} +
+          echo "工具链缓存已激活"
+
+      # ccache：跨轮复用编译对象。不缓存 build_dir 而是选它，原因写在
+      # config/base.config 的 ccache 段里（结论：build_dir 里内核的失效条件
+      # 恰好与「需要重编」的条件重合，收益小；ccache 是文件级哈希，更耐用）。
+      # key 带 run_id 是因为 actions/cache 在 key 命中时不会重新保存 —— 固定 key
+      # 会让第一轮之后新编出的对象永远存不进去。
+      - name: 恢复 ccache
+        id: cc
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/.ccache
+          key: x86-ccache-${{ env.SRC_HASH }}-${{ github.run_id }}
+          # 回退是安全的：ccache 按「源文件 + 命令行 + 编译器 + 头文件」哈希命中，
+          # 换版本或换工具链时旧对象只会不命中，不会产出错误的 .o。
+          restore-keys: |
+            x86-ccache-${{ env.SRC_HASH }}-
+            x86-ccache-
+
+      - name: 打印 ccache 生效配置并重置计数
+        if: always()
+        run: |
+          export CCACHE_DIR="$PWD/openwrt/.ccache"
+          # 环境变量与 ccache.conf 的优先级是「环境变量高」，而 rules.mk 又写了
+          # CCACHE_NOCOMPRESS / CCACHE_BASEDIR / CCACHE_DIR 三个。这里把最终生效值
+          # 打出来，省得靠猜——2G 那一轮就是没看配置才误以为缓存在起作用。
+          ccache -p 2>/dev/null | grep -E '\((default|environment)\)' | grep -E \
+            'max_size|limit_multiple|compression|compiler_check|base_dir|cache_dir' || true
+          echo "跨轮继承的统计（含历史轮次）："
+          ccache -s 2>/dev/null | sed -n '1,6p' || echo "（无 ccache 目录）"
+          # 清零：不清的话 ccache -s 是「缓存目录建立以来的累计值」，
+          # 12% 这个数字混着好几轮，看不出本轮到底命中多少。
+          ccache -z 2>/dev/null || true
+
+      - name: 校验自定义包是否真实生效
+        run: bash scripts/check-packages.sh openwrt "x86"
+
+      - name: 下载源码包
+        run: |
+          cd openwrt
+          # 并行下载失败多半是上游网络抖动，单线程补一次；只有补完仍失败才算真问题
+          if make -j16 download > /tmp/dl1.log 2>&1; then
+            echo "下载完成"
+          elif make -j1 download > /tmp/dl2.log 2>&1; then
+            echo "下载完成（重试后全部成功）"
+          else
+            echo "::warning::仍有源码包下载失败，编译阶段会再试一次"
+            grep -iE "error|failed|cannot" /tmp/dl2.log | tail -20 || true
+          fi
+
+      # 编译、资源心跳、失败定位都在 scripts/build.sh：并行 make 的出错现场常被吞成
+      # 一行 "ERROR: <子目录> failed to build."，脚本会只对该子目录单线程重跑拿完整报错
+      - name: 编译
+        run: bash scripts/build.sh openwrt "$GITHUB_WORKSPACE"
+
+      - name: 收集产物
+        run: bash scripts/collect-artifacts.sh openwrt "x86" "x86/64" "artifact/x86"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-x86-${{ needs.setup.outputs.version }}
+          path: artifact/x86/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: 截断构建日志
+        if: failure()
+        run: |
+          [ -f build.log ] && tail -n 5000 build.log > build-tail.log || true
+          # 重跑日志里才是真正的报错，单独截一段带进诊断包（别整包上传，V=s 能到几百 MB）
+          [ -f retry.log ] && tail -n 3000 retry.log > retry-tail.log || true
+
+      - name: 上传失败诊断包
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diag-x86-${{ github.run_id }}
+          path: |
+            build-tail.log
+            retry-tail.log
+            usage.log
+            openwrt/.config
+            openwrt/.config.requested
+            openwrt/logs/
+            openwrt/bin/targets/**/*.manifest
+          retention-days: 7
+          if-no-files-found: warn
+
+      # 命中率只有在这里才看得见：编译期 ccache 一声不响，全靠这几行判断缓存是否真在起作用。
+      # 计数已在「打印 ccache 生效配置并重置计数」里清零，所以下面就是本轮的结果。
+      - name: ccache 统计
+        if: always()
+        run: |
+          export CCACHE_DIR="$PWD/openwrt/.ccache"
+          echo "命中的缓存 key: ${{ steps.cc.outputs.cache-matched-key || '（未命中，本轮从零开始）' }}"
+          ccache -s 2>/dev/null || echo "（无 ccache 目录，本轮未产生对象）"
+          du -sh openwrt/.ccache 2>/dev/null || true
+          # ccache 4.9 的 -s 不报条目数，自己数：结果文件的文件名是 *R（未压缩时
+          # 体积≈.o 本体），据此可以估出「平均对象多大、工作集还差多少」。
+          entries=$(find openwrt/.ccache -type f -name '*R' 2>/dev/null | wc -l)
+          echo "对象条目数: $entries"
+          # host 工具 stamp 有没有被恢复：这两个数如果是 0，说明 hstamp 缓存没生效，
+          # 下一轮 tools/ 还会整段重编（约 21 分钟）。
+          echo "host stamp: prepared=$(find openwrt/build_dir/host -maxdepth 2 -name '.prepared*' 2>/dev/null | wc -l)" \
+               "built=$(find openwrt/build_dir/host -maxdepth 2 -name '.built' 2>/dev/null | wc -l)" \
+               "| build_dir/host $(du -sh openwrt/build_dir/host 2>/dev/null | cut -f1)"
+          # 顶到上限就说明工作集比缓存大，LRU 会从头淘汰，命中率不会随轮次上升。
+          # 这个判断比命中率更早给出结论：还在 100% 就说明继续加大上限才有意义。
+          size_mb=$(du -sm openwrt/.ccache 2>/dev/null | cut -f1)
+          case "${CCACHE_MAXSIZE:-}" in
+            *G) cap_mb=$(( ${CCACHE_MAXSIZE%G} * 1024 )) ;;
+            *M) cap_mb=${CCACHE_MAXSIZE%M} ;;
+            *)  cap_mb=0 ;;
+          esac
+          if [ "${size_mb:-0}" -ge $(( cap_mb * 95 / 100 )) ]; then
+            echo "::warning::ccache 已顶到上限（${size_mb}MB / ${CCACHE_MAXSIZE}），工作集大于缓存，命中率不会继续上升"
+          fi
+
+      # GitHub 的 cache 不能覆盖同名 key，而这里的 key 每轮都带 run_id，
+      # 不自清会一路累加直到把 10GB 配额吃光、连带挤掉工具链缓存。
+      # 每台设备只保留最新一份；清理失败不阻断保存。
+      # 清理与保存之间有个短窗口：save 若因网络失败，这份缓存就空了，下轮重建即可。
+      # 整段以 || true 收尾：清理只是维护动作，绝不能因为它把一次成功的构建标成失败。
+      - name: 清理旧的缓存条目
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 前缀同时匹配 ccache 与 hstamp：两者 key 都带 run_id，不自清会一路累加。
+          gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | select(.key | startswith("x86-ccache-") or startswith("x86-hstamp-")) | .id' \
+            2>/dev/null | while read -r id; do
+              [ -n "$id" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" >/dev/null 2>&1 || true
+            done || true
+          echo "已清理 x86 的旧 ccache / hstamp 条目"
+
+      # 失败时也保存：半份缓存下轮还能命中一半，比从零开始强。
+      - name: 保存 ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/.ccache
+          key: x86-ccache-${{ env.SRC_HASH }}-${{ github.run_id }}
+
+      - name: 保存 host 工具 stamp
+        # 编译前就失败时 build_dir/host 可能不存在，cache/save 会直接报错；
+        # 这只是加速用的旁枝，不能让它把一次成功的构建标成失败。
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            openwrt/build_dir/host/*/.prepared*
+            openwrt/build_dir/host/*/.configured*
+            openwrt/build_dir/host/*/.built*
+          key: x86-hstamp-${{ env.SRC_HASH }}-${{ github.run_id }}
+
+  # 发布单独成一个 job：构建与发布解耦，构建失败时不会误发产物。
+  #
+  # 用 gh CLI 而不是第三方 release-action：后者在「更新已存在的 Release」时返回
+  # 403 Resource not accessible，但同一个 PATCH 用 GITHUB_TOKEN 直接调用是 200
+  # （已用一次性诊断流程逐参数验证：name / tag_name / make_latest / target_commitish
+  # 全部 rc=0），说明问题在它自己那层而不是权限。换成 gh 后行为透明、报错直接。
+  publish:
+    name: 发布到 Release
+    needs: [setup, build]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # 必须早于下载产物：checkout 默认 clean，会把未跟踪的 dist/ 一并删掉
+      - name: 检出本仓库
+        uses: actions/checkout@v7
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出待发布文件
+        run: ls -lh dist
+
+      # 标签不跟着产物移动。GITHUB_TOKEN 不允许把 ref 指向「改动过
+      # .github/workflows/ 的 commit」：git push 报 refusing to allow a GitHub App
+      # to create or update workflow，改用 REST API 更新 ref 同样 403，而
+      # `workflows` 权限不在 workflow 可声明的 permissions 列表里。
+      # 本仓库几乎每个 commit 都动过 workflow，所以这条路是死的。
+      # 代价：同一版本号重复构建时标签停在首次发布的位置，产物来源改由 Release
+      # 说明里的 commit 记录。要移动标签只能上 PAT，不值得为一个标签引入长期 secret。
+      - name: 发布到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # 不用 GITHUB_SHA：保留变量在 env: 里覆盖不生效
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          bash scripts/publish-release.sh \
+            "v${{ needs.setup.outputs.version }}" \
+            "${{ needs.setup.outputs.version }}" \
+            dist
