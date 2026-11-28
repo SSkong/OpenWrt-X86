@@ -115,10 +115,13 @@ fi
 # 这里曾经是直接 `grep '^CONFIG_PACKAGE_...=y' .config.requested`：grep -o 只看前缀，
 # 不看后面是否被设备配置关掉，于是设备级显式关闭的包照样被算成「请求了但没生效」，
 # 构建在几分钟就红。已改为复用 req，与上面的判定同一口径。
-# 第三方包的包名特例（stuntman-client / easytier / autocore-* 等）已随第三方包清空删除；
-# 后续加包若要纳入关键清单，在这里补对应名字即可。
+# 非 luci/kmod 前缀的第三方核心包也要纳入关键清单，否则「面板在、核心不在」
+# 这种 defconfig 不会报错的失败会漏过去。
 awk '{
-	if ($0 ~ /^(luci-app-|luci-theme-|kmod-)/) print $0
+	if ($0 ~ /^(luci-app-|luci-theme-|kmod-)/ ||
+	    $0 == "stuntman-client" || $0 == "easytier" ||
+	    $0 == "mihomo" || $0 == "rtp2httpd" || $0 == "zerotier" ||
+	    $0 == "mosdns" || $0 == "autocore-arm" || $0 == "autocore-x86") print $0
 }' "$WORK/req" | sort -u > "$WORK/want"
 
 lost=0

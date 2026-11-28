@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
-# 第三方软件包引入 —— 当前为空，等待按需重新添加
+# 第三方软件包引入 —— 全部克隆到 package/custom/<名称>
 #
-# 基底保持纯净：官方 OpenWrt 25.12 + LuCI + SONiC fullcone 补丁。
-# 要引入第三方包时：
-#   1. 在 clone_all() 里加一行  clone_pkg <目录名> <owner/repo> <分支> [sub]
-#      （第 4 个参数传 sub 表示连子模块一起浅克隆）
-#   2. 在 config/base.config 的「第三方软件包」一节加对应 CONFIG_PACKAGE_...=y
-#   3. 若上游包需要本地修正，在 patch_vendor() 里加断言式修正（改完必须验到）
+# 顺序：clone_all → patch_vendor → dedupe（dedupe 必须最后）
+#   clone_all    幂等克隆；网络抖动重试 3 次，阶段末汇总失败项
+#   patch_vendor 对需要修正的上游包做断言式修正（改完必须验到，否则 die）
+#   dedupe       删除 feeds 里与 custom 同名的副本，避免重复定义
 #
-# 阶段顺序：clone_all → patch_vendor → dedupe。dedupe 必须最后，它会删除 feeds
-# 里与 package/custom 同名的副本，避免 buildroot 收集阶段重复定义报错。
-# 原先为 helloworld / fchomo 等包准备的工具链换源（golang / node）已一并清空，
-# 新包确有需要时再单独添加。
+# 目录名必须等于 PKG_NAME（根 Makefile 无 PKG_NAME 时按目录名回退）。
+# 主题 / LuCI 应用多属后者，因此克隆目录名不可随意改动。
 set -uo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
@@ -21,14 +17,12 @@ CLONE_FAILED=()
 CLONE_FAIL_COUNT=0
 
 # clone_pkg <目标名> <owner/repo> <分支> [sub]
-# 目录名应等于上游 Makefile 的 PKG_NAME（根 Makefile 无 PKG_NAME 时按目录名回退）。
-# 网络抖动很常见，失败重试 3 次；仍失败只记名字，由 clone_all 在阶段末汇总退出。
+# 第 4 个参数传 sub = 连子模块一起浅克隆（fchomo 前端依赖 js-md5）。
 clone_pkg() {
 	local name="$1" repo="$2" branch="$3" want_sub="${4:-}" try=1
 	step "${name}  <= ${repo}@${branch}"
 	while :; do
 		rm -rf "package/custom/${name}"
-		# ${want_sub:+…} 不加引号，靠分词展开成两个独立参数；sub 之外的值一律忽略
 		if git clone -q --depth 1 --single-branch ${want_sub:+--recurse-submodules --shallow-submodules} \
 			-b "$branch" "https://github.com/${repo}.git" "package/custom/${name}" 2>/dev/null; then
 			rm -rf "package/custom/${name}/.github" "package/custom/${name}/.git"
@@ -45,15 +39,60 @@ clone_pkg() {
 }
 
 # ==============================================================================
-# 阶段 1/3：克隆第三方上游源（当前为空）
+# 阶段 1/3：克隆第三方上游源
 # ==============================================================================
 clone_all() {
 	step "阶段 1/3 克隆第三方上游源"
 	ensure_dir package/custom
 
-	# 在此按需添加，例如：
-	#   clone_pkg luci-app-xxx  owner/repo  main
-	#   clone_pkg mihomo       owner/repo  master  sub
+	# --- DNS / 广告过滤 ---
+	# 目录名必须等于 PKG_NAME：该包声明 CONFLICTS:=luci-app-adguardhome，
+	# 克隆到 adguardhome 目录会与官方核心包同名；官方副本由 dedupe 删除。
+	clone_pkg luci-app-adguardhome-tk  w9315273/luci-app-adguardhome         main
+	clone_pkg mosdns                   sbwml/luci-app-mosdns                  v5       # mosdns + geo2txt + luci-app-mosdns
+	clone_pkg luci-app-oxidns          Arthur97172/luci-app-oxidns            main
+
+	# --- 主题与主题配置（3 套主题，运行时只启用一套）---
+	clone_pkg luci-theme-aurora        eamonxg/luci-theme-aurora              master
+	clone_pkg luci-app-aurora-config   eamonxg/luci-app-aurora-config         master
+	clone_pkg luci-theme-argon         jerrykuku/luci-theme-argon             master
+	clone_pkg luci-app-argon-config    jerrykuku/luci-app-argon-config        master
+	clone_pkg luci-theme-shadcn        eamonxg/luci-theme-shadcn              main
+
+	# --- 代理 / 穿透 / 组网 ---
+	# 这些套件都提供 mihomo 或占用 /usr/bin/mihomo，构建可同时通过，
+	# 但开机后会争抢 53 端口与 nft 规则，详见 base.config 的警示。
+	clone_pkg clashoo                  kenzok8/openwrt-clashoo                main     # clashoo + luci-app-clashoo
+	clone_pkg daede                    kenzok8/openwrt-daede                  main     # dae + daed + luci-app-daede + vmlinux-btf
+	clone_pkg easytier                 EasyTier/luci-app-easytier             main     # easytier + easytier-noweb + luci-app-easytier
+	clone_pkg nikki                    nikkinikki-org/OpenWrt-nikki           main     # nikki + luci-app-nikki + mihomo-alpha/-meta
+	clone_pkg openclash                vernesong/OpenClash                    master   # 包在子目录 luci-app-openclash/
+	clone_pkg openwrt-passwall         Openwrt-Passwall/openwrt-passwall      main     # 包在子目录 luci-app-passwall/
+	clone_pkg fchomo                   fcshark-org/openwrt-fchomo             master   sub  # mihomo + luci-app-fchomo；前端含 js-md5 子模块
+	clone_pkg zerotier-luci            rabbitrogi/luci-app-zerotier           main     # 核心 zerotier 用官方 feeds
+
+	# --- NAT / P2P / 端口转发 ---
+	clone_pkg natmapt                  muink/openwrt-natmapt                  master
+	clone_pkg luci-app-natmapt         muink/luci-app-natmapt                 master
+	clone_pkg stuntman                 muink/openwrt-stuntman                 master   # stuntman-client/-server
+
+	# --- 系统 / 运维 / 磁盘 ---
+	clone_pkg corestatus               Arthur97172/luci-app-corestatus        main
+	clone_pkg fileassistant            Arthur97172/luci-app-fileassistant     main
+	clone_pkg ledcontrol               Arthur97172/luci-app-ledcontrol        main
+	clone_pkg lucky                    sirpdboy/luci-app-lucky                main     # lucky + luci-app-lucky
+	clone_pkg netspeedtest             muink/luci-app-netspeedtest            master
+	clone_pkg online-upgrade           Arthur97172/luci-app-online-upgrade    main
+	clone_pkg partexp                  sirpdboy/luci-app-partexp              main
+	clone_pkg rtp2httpd                stackia/rtp2httpd                      main     # 包在子目录 openwrt-support/
+	clone_pkg substore                 Arthur97172/luci-app-substore          main     # 依赖 luci-lua-runtime + luci-compat
+	clone_pkg tasks                    Arthur97172/luci-app-tasks             main
+	clone_pkg wechatpush               tty228/luci-app-wechatpush             master
+	clone_pkg vlmcsd                   permails/luci-app-vlmcsd               main     # 外层须叫 luci-app-vlmcsd，否则与内嵌 vlmcsd/ 子包同名
+	clone_pkg apbridge                 SSkong/luci-app-apbridge               main     # 自研：跨子网访问 AP / 光猫
+	clone_pkg wolmon                   my1639963/luci-app-wolmon              main     # src/luci-app-wolmon，下方修相对 include
+	clone_pkg openappfilter            destan19/OpenAppFilter                 master   # luci-app-oaf + oaf + open-app-filter
+	clone_pkg autocore                 MinimaxFlora/autocore                  openwrt-25.12  # 变体 autocore-arm / autocore-x86，设备配置里分别选
 
 	if [ "$CLONE_FAIL_COUNT" -gt 0 ]; then
 		printf 'ERROR: %d 个上游仓库克隆失败（各已重试 3 次）：\n' "$CLONE_FAIL_COUNT" >&2
@@ -63,26 +102,100 @@ clone_all() {
 }
 
 # ==============================================================================
-# 阶段 2/3：上游包本地修正（当前为空）
-# 加修正时沿用原来的约定：改完必须验到，断言失败直接 die，不静默放过。
+# 阶段 2/3：给上游包打本地修正（改完必须验到，否则直接退出）
 # ==============================================================================
 patch_vendor() {
-	step "阶段 2/3 第三方包本地修正（当前无）"
+	step "阶段 2/3 上游包本地修正"
+
+	# ---------- wolmon 相对 include 修正（克隆布局下 ../../luci.mk 指向错误）----------
+	WOLMON_MK="package/custom/wolmon/src/luci-app-wolmon/Makefile"
+	if [ -f "$WOLMON_MK" ]; then
+		if has_text 'include $(TOPDIR)/feeds/luci/luci.mk' "$WOLMON_MK"; then
+			sub "wolmon: include 已是绝对路径"
+		elif has_text 'include ../../luci.mk' "$WOLMON_MK"; then
+			sed -i 's|^include ../../luci.mk$|include $(TOPDIR)/feeds/luci/luci.mk|' "$WOLMON_MK" ||
+				die "wolmon Makefile 改写失败: $WOLMON_MK"
+			has_text 'include $(TOPDIR)/feeds/luci/luci.mk' "$WOLMON_MK" ||
+				die "wolmon: include 改写未生效: $WOLMON_MK"
+			sub "wolmon: include 路径已改为绝对路径"
+		else
+			warn "wolmon: $WOLMON_MK 里既没有 '../../luci.mk' 也没有绝对路径形式，布局可能已变，需人工确认"
+		fi
+	else
+		warn "wolmon: 未找到 $WOLMON_MK，跳过 include 修正"
+	fi
+
+	# ---------- vlmcsd：让本包绕开 ccache ----------
+	# BASECFLAGS 里有 -DVLMCSD_COMPILER=\"$(notdir $(CC))\"；ccache 会把 CC 变成
+	# "ccache <gcc>"，转义引号不构成 shell 引用，第二个词被 gcc 当成源文件。
+	# 这个包只有十几个源文件，直接给它不带前缀的编译器。
+	VLM_MK="package/custom/luci-app-vlmcsd/vlmcsd/Makefile"
+	VLM_MARK='MAKE_FLAGS += CC="$(TARGET_CROSS)gcc"'
+	if [ -f "$VLM_MK" ]; then
+		if has_text "$VLM_MARK" "$VLM_MK"; then
+			sub "vlmcsd: CC 覆盖已存在"
+		elif has_text 'define Package/vlmcsd/install' "$VLM_MK"; then
+			awk -v mark="$VLM_MARK" '
+				/^define Package\/vlmcsd\/install/ {
+					print "# 本包把编译器名写进 -DVLMCSD_COMPILER，CC 带空格会被 shell 切词，故绕开 ccache"
+					print mark
+					print ""
+				}
+				{ print }
+			' "$VLM_MK" > "$VLM_MK.tmp" && mv "$VLM_MK.tmp" "$VLM_MK" ||
+				{ rm -f "$VLM_MK.tmp"; die "vlmcsd: 写入 CC 覆盖失败"; }
+			has_text "$VLM_MARK" "$VLM_MK" ||
+				die "vlmcsd: CC 覆盖没写进去（$VLM_MK）"
+			sub "vlmcsd: 已改用不带 ccache 前缀的 CC"
+		else
+			warn "vlmcsd: $VLM_MK 里找不到 'define Package/vlmcsd/install'，上游结构可能已变"
+		fi
+	else
+		warn "vlmcsd: 未找到 $VLM_MK，跳过 ccache 修正"
+	fi
+
+	# ---------- fchomo：把 .prepare.sh 里查 GitHub API 的 latest 换成固定版本 ----------
+	# 上游用 curl api.github.com/.../releases/latest 现查 gm / minify 版本。
+	# CI runner 出口 IP 共享，未认证配额 60 次/小时；被打满时 latest 为空，
+	# 拼出 404 地址，而脚本没有 set -e，会"成功"地产出坏掉的前端。
+	FCHOMO_PREP="package/custom/fchomo/luci-app-fchomo/.prepare.sh"
+	if [ -f "$FCHOMO_PREP" ]; then
+		sed -i -E \
+			's|^latest="\$\(curl -L https://api\.github\.com/repos/kpym/gm[^)]*\)"|latest="v0.26.0"|;
+			 s|^latest="\$\(curl -L https://api\.github\.com/repos/tdewolff/minify[^)]*\)"|latest="v2.24.25"|' \
+			"$FCHOMO_PREP" || die "fchomo: .prepare.sh 改写失败: $FCHOMO_PREP"
+		has_line '^latest="v0\.26\.0"' "$FCHOMO_PREP" ||
+			die "fchomo: gm 版本未钉死（上游 .prepare.sh 可能已改写，需人工确认）"
+		has_line '^latest="v2\.24\.25"' "$FCHOMO_PREP" ||
+			die "fchomo: minify 版本未钉死（上游 .prepare.sh 可能已改写，需人工确认）"
+		if has_text 'api.github.com' "$FCHOMO_PREP"; then
+			warn "fchomo: .prepare.sh 里仍有 api.github.com 调用（可能是上游新增的，需人工确认是否会限流）"
+		fi
+		sub "fchomo: gm v0.26.0 / minify v2.24.25 已钉死，不再查询 GitHub API"
+	else
+		warn "fchomo: 未找到 $FCHOMO_PREP，跳过版本钉死"
+	fi
 }
 
 # ==============================================================================
 # 阶段 3/3：去重（必须最后一步）
-# 删除 feeds 源码树与 package/feeds 符号链接中与 package/custom 同名的副本。
 # ==============================================================================
 dedupe() {
 	step "阶段 3/3 与 custom 同名的 feeds 副本去重"
-	[ -d package/custom ] || return 0
 
+	# 取全部 custom 包的 PKG_NAME，根 Makefile 无 PKG_NAME 者按目录名回退。
 	hb_names="$(mktemp)" || die "mktemp 失败"
 	find package/custom -mindepth 2 -name Makefile 2>/dev/null | while read -r mk; do
 		n=$(grep -oE "^PKG_NAME[[:space:]]*:=[[:space:]]*[A-Za-z0-9._+-]+" "$mk" 2>/dev/null | head -1 | sed -E 's/^PKG_NAME[[:space:]]*:=//')
 		if [ -n "$n" ]; then echo "$n"; else echo "$mk" | sed -E 's#package/custom/([^/]+)/.*#\1#'; fi
 	done | sed '/^$/d' | sort -u > "$hb_names"
+
+	# luci-app-adguardhome-tk 声明 CONFLICTS:=luci-app-adguardhome，而 feeds install -a
+	# 会装官方副本，kconfig 里变成 depends on !PACKAGE_luci-app-adguardhome → tk 变体被静默取消。
+	for _p in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
+		find feeds -maxdepth 4 -mindepth 2 -type d -name "$_p" -exec rm -rf {} + 2>/dev/null || true
+		find package/feeds -maxdepth 2 -name "$_p" -exec rm -rf {} + 2>/dev/null || true
+	done
 
 	removed=0
 	while read -r n; do

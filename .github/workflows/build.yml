@@ -1,7 +1,7 @@
 name: Build OpenWrt
 
-# 纯净 OpenWrt 源码编译：官方 25.12 + SONiC fullcone 补丁
-# 第三方软件包当前为空，按需在 scripts/fetch-packages.sh 里添加
+# 纯净 OpenWrt 源码编译：官方 25.12 + SONiC fullcone 补丁 + 35 个第三方源
+# 第三方包清单见 scripts/fetch-packages.sh，启用项见 config/base.config 第三节
 # 本仓库只编译 X86（x86），设备参数见 config/devices.json
 # 内核：除 SONiC fullcone 外不做任何改动（H68K 仓另有该设备必需的内核补丁）
 #
@@ -9,7 +9,7 @@ name: Build OpenWrt
 #   scripts/doctor.sh                                   静态自检（不需要源码树）
 #   scripts/check-devices.sh                            设备矩阵 ↔ 设备配置
 #   scripts/lint-config.sh                              配置 lint
-#   scripts/fetch-packages.sh openwrt                   克隆第三方包（当前为空）
+#   scripts/fetch-packages.sh openwrt                   克隆第三方包
 #   scripts/patch-fullcone.sh openwrt patches/fullcone  fullcone 补丁
 #   scripts/patch-h68k.sh openwrt patches/h68k          H68K 设备补丁
 #   scripts/setup-device.sh openwrt x86                 默认 IP / 主机名
@@ -123,6 +123,29 @@ jobs:
             python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools \
             subversion swig time uglifyjs unzip upx-ucl wget xz-utils zip zlib1g-dev zstd
 
+      - name: 准备 BPF 宿主工具链
+        # dae / daed 会 include bpf.mk，USE_LLVM_HOST 模式下它按「不带版本号」的
+        # clang / llc / opt / llvm-dis / llvm-strip 去 PATH 里找（见 include/bpf.mk 的
+        # find-llvm-tool），而 Ubuntu 默认只装带版本号的（clang-18、llc-18…）。
+        # 这里把实际 LLVM 目录里的工具软链到 /usr/local/bin；缺任何一个，dae/daed 编
+        # eBPF 时都会失败。
+        run: |
+          set -euo pipefail
+          llvm_bin="$(dirname "$(readlink -f "$(command -v clang)")")"
+          echo "LLVM 工具目录: $llvm_bin"
+          linked=0
+          for t in clang llc opt llvm-dis llvm-strip llvm-ar llvm-nm llvm-objcopy llvm-ranlib; do
+            if [ -x "$llvm_bin/$t" ]; then
+              sudo ln -sf "$llvm_bin/$t" "/usr/local/bin/$t"
+              linked=$((linked + 1))
+            fi
+          done
+          echo "已建立 $linked 个软链"
+          clang --version | head -1
+          for t in llc opt llvm-dis llvm-strip; do
+            command -v "$t" >/dev/null 2>&1 || echo "::warning::BPF 工具链缺少 $t，dae/daed 编译可能失败"
+          done
+
       - name: 克隆 OpenWrt 源码（官方）
         run: |
           git clone -q --depth 1 -b "v${{ needs.setup.outputs.version }}" \
@@ -137,7 +160,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: 引入第三方软件包（当前为空）
+      - name: 引入第三方软件包
         run: bash scripts/fetch-packages.sh openwrt
 
       - name: SONiC fullcone NAT 补丁
