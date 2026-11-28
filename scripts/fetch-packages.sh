@@ -88,7 +88,7 @@ clone_all() {
 	clone_pkg substore                 Arthur97172/luci-app-substore          main     # 依赖 luci-lua-runtime + luci-compat
 	clone_pkg tasks                    Arthur97172/luci-app-tasks             main
 	clone_pkg wechatpush               tty228/luci-app-wechatpush             master
-	clone_pkg vlmcsd                   permails/luci-app-vlmcsd               main     # 外层须叫 luci-app-vlmcsd，否则与内嵌 vlmcsd/ 子包同名
+	clone_pkg luci-app-vlmcsd          permails/luci-app-vlmcsd               main     # 目录名须=luci-app-vlmcsd：根 Makefile 无 PKG_NAME，包名由 luci.mk 按目录名推导
 	clone_pkg apbridge                 SSkong/luci-app-apbridge               main     # 自研：跨子网访问 AP / 光猫
 	clone_pkg wolmon                   my1639963/luci-app-wolmon              main     # src/luci-app-wolmon，下方修相对 include
 	clone_pkg openappfilter            destan19/OpenAppFilter                 master   # luci-app-oaf + oaf + open-app-filter
