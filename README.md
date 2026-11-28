@@ -4,6 +4,12 @@
 
 原仓库保留为归档与源码总仓；三个设备仓库各自独立编译、独立发布 Release，互不干扰 —— 一台失败不会拖累另外两台，也不会把别人的产物从同一个 Release 里删掉。
 
+## 当前基线
+
+- 官方 OpenWrt 25.12.x + LuCI（中文）
+- SONiC fullcone NAT 补丁：`patches/fullcone/`，由 `scripts/patch-fullcone.sh` 应用
+- **第三方软件包为空**，按需重新添加（见下）
+
 ## 设备参数
 
 | 项 | 值 |
@@ -16,6 +22,19 @@
 | 内网网段 | `10.0.0.0/24` |
 
 设备清单的唯一来源是 `config/devices.json`，只含本设备一条。
+
+## 添加第三方包
+
+1. 在 `scripts/fetch-packages.sh` 的 `clone_all()` 里加一行：
+   ```bash
+   clone_pkg <目录名> <owner/repo> <分支> [sub]
+   ```
+   `<目录名>` 应等于上游 Makefile 的 `PKG_NAME`；根目录无 Makefile 时按克隆目录名回退。第 4 个参数传 `sub` 表示连子模块一起浅克隆。
+2. 在 `config/base.config` 的「三、第三方软件包」一节加 `CONFIG_PACKAGE_<包名>=y`。
+3. 若上游包需要本地修正（hash skip、路径改写、postinst 宏等），在 `patch_vendor()` 里加断言式修正：改完必须验到，否则 `die`。
+4. 本地跑 `bash scripts/doctor.sh` 做静态自检，再触发 Actions 构建；`scripts/check-packages.sh` 会校验请求的包是否真的进了 `.config`。
+
+> `fetch-packages.sh` 最后的 `dedupe` 会自动删除 feeds 里与 `package/custom` 同名的副本。若新包声明了 `CONFLICTS` 互斥关系，可能还需要显式删掉对应的官方副本。
 
 ## 触发构建
 
@@ -45,7 +64,7 @@ Actions → **Build OpenWrt** → **Run workflow**：
 
 ```bash
 bash scripts/doctor.sh                                   # 静态自检，不需要源码树
-bash scripts/fetch-packages.sh openwrt                   # 克隆自定义包
+bash scripts/fetch-packages.sh openwrt                   # 克隆第三方包（当前为空）
 bash scripts/patch-fullcone.sh openwrt patches/fullcone  # fullcone 补丁
 bash scripts/setup-device.sh openwrt x86
 bash scripts/check-packages.sh openwrt x86
@@ -61,4 +80,4 @@ bash scripts/collect-artifacts.sh openwrt x86 x86/64 out
 
 ## 与原仓库的关系
 
-`scripts/`、`patches/fullcone/`、`config/base.config` 与三个 workflow 都来自原仓库的 `d952f27` 提交，内容一致。设备专属部分只保留本设备：`config/x86.config`" + ("、`patches/h68k/`" if d["name"] == "h68k" else "") + "。以后改公共脚本或补丁，记得同步到另外两个仓库。
+`scripts/`、`patches/fullcone/`、`config/base.config` 与三个 workflow 派生自原仓库的 `d952f27` 提交。本次清理移除了全部第三方软件包及其配套修正与工具链换源，只保留 fullcone 补丁和官方源基础配置；设备专属部分只保留本设备的 `config/x86.config`。以后改公共脚本或补丁，记得同步到另外两个仓库。

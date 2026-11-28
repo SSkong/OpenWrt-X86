@@ -71,4 +71,4 @@ fi
 # ---------- 摘要 ----------
 sources="$(grep -cE '^[[:space:]]*clone_pkg[[:space:]]' "$ROOT/scripts/fetch-packages.sh" | tr -d ' ')"
 pkgs="$(grep -cE '^CONFIG_PACKAGE_' "$CONFIG_DIR/base.config" | tr -d ' ')"
-step "自检通过（上游源 ${sources} 个 / base.config 选中包 ${pkgs} 个）"
+step "自检通过（第三方源 ${sources} 个 / base.config 选中包 ${pkgs} 个）"

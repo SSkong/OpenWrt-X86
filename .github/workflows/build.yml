@@ -1,14 +1,15 @@
 name: Build OpenWrt
 
-# 纯净 OpenWrt 源码编译：官方 25.12 + 自定义软件包
+# 纯净 OpenWrt 源码编译：官方 25.12 + SONiC fullcone 补丁
+# 第三方软件包当前为空，按需在 scripts/fetch-packages.sh 里添加
 # 本仓库只编译 X86（x86），设备参数见 config/devices.json
-# 内核：除 H68K 设备支持补丁与 SONiC fullcone 外不做任何改动
+# 内核：除 SONiC fullcone 外不做任何改动（H68K 仓另有该设备必需的内核补丁）
 #
 # 步骤里的复杂逻辑都放在 scripts/ 下，本地可用同样的命令复现：
 #   scripts/doctor.sh                                   静态自检（不需要源码树）
 #   scripts/check-devices.sh                            设备矩阵 ↔ 设备配置
 #   scripts/lint-config.sh                              配置 lint
-#   scripts/fetch-packages.sh openwrt                   克隆上游包
+#   scripts/fetch-packages.sh openwrt                   克隆第三方包（当前为空）
 #   scripts/patch-fullcone.sh openwrt patches/fullcone  fullcone 补丁
 #   scripts/patch-h68k.sh openwrt patches/h68k          H68K 设备补丁
 #   scripts/setup-device.sh openwrt x86                 默认 IP / 主机名
@@ -17,8 +18,8 @@ name: Build OpenWrt
 #   scripts/collect-artifacts.sh openwrt x86 x86/64 out 收集产物
 #
 # 两层缓存（都只用 Actions cache，总量 10GB）：
-#   staging_dir/host*、tool*  三份约 1.2GB，工具链与 host 工具
-#   openwrt/.ccache           三份，各限 2G，编译对象（见 config/base.config）
+#   staging_dir/host*、tool*  一份约 1.2GB，工具链与 host 工具
+#   openwrt/.ccache           一份，上限见 env.CCACHE_MAXSIZE（当前 5G）
 
 on:
   workflow_dispatch:
@@ -122,29 +123,6 @@ jobs:
             python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools \
             subversion swig time uglifyjs unzip upx-ucl wget xz-utils zip zlib1g-dev zstd
 
-      - name: 准备 BPF 宿主工具链
-        # dae / daed 会 include bpf.mk，USE_LLVM_HOST 模式下它按「不带版本号」的
-        # clang / llc / opt / llvm-dis / llvm-strip 去 PATH 里找（见 include/bpf.mk 的
-        # find-llvm-tool），而 Ubuntu 默认只装带版本号的（clang-18、llc-18…）。
-        # 这里把实际 LLVM 目录里的工具软链到 /usr/local/bin；缺任何一个，dae/daed 编
-        # eBPF 时都会失败。
-        run: |
-          set -euo pipefail
-          llvm_bin="$(dirname "$(readlink -f "$(command -v clang)")")"
-          echo "LLVM 工具目录: $llvm_bin"
-          linked=0
-          for t in clang llc opt llvm-dis llvm-strip llvm-ar llvm-nm llvm-objcopy llvm-ranlib; do
-            if [ -x "$llvm_bin/$t" ]; then
-              sudo ln -sf "$llvm_bin/$t" "/usr/local/bin/$t"
-              linked=$((linked + 1))
-            fi
-          done
-          echo "已建立 $linked 个软链"
-          clang --version | head -1
-          for t in llc opt llvm-dis llvm-strip; do
-            command -v "$t" >/dev/null 2>&1 || echo "::warning::BPF 工具链缺少 $t，dae/daed 编译可能失败"
-          done
-
       - name: 克隆 OpenWrt 源码（官方）
         run: |
           git clone -q --depth 1 -b "v${{ needs.setup.outputs.version }}" \
@@ -159,7 +137,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: 引入自定义软件包
+      - name: 引入第三方软件包（当前为空）
         run: bash scripts/fetch-packages.sh openwrt
 
       - name: SONiC fullcone NAT 补丁
@@ -251,7 +229,7 @@ jobs:
           # 12% 这个数字混着好几轮，看不出本轮到底命中多少。
           ccache -z 2>/dev/null || true
 
-      - name: 校验自定义包是否真实生效
+      - name: 校验包是否真实生效
         run: bash scripts/check-packages.sh openwrt "x86"
 
       - name: 下载源码包

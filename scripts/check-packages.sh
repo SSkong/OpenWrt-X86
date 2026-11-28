@@ -113,14 +113,12 @@ fi
 # 不手工维护清单，而是从**最终意图**（$WORK/req，已按「同符号最后一行为准」求解）里筛。
 #
 # 这里曾经是直接 `grep '^CONFIG_PACKAGE_...=y' .config.requested`：grep -o 只看前缀，
-# 不看后面是否被设备配置关掉，于是 x86 明确写着
-# `# CONFIG_PACKAGE_luci-app-dockox is not set`，它照样被算成「请求了但没生效」，
-# 构建在 4 分钟就红（run 41203401554）。已改为复用 req，与上面的判定同一口径。
+# 不看后面是否被设备配置关掉，于是设备级显式关闭的包照样被算成「请求了但没生效」，
+# 构建在几分钟就红。已改为复用 req，与上面的判定同一口径。
+# 第三方包的包名特例（stuntman-client / easytier / autocore-* 等）已随第三方包清空删除；
+# 后续加包若要纳入关键清单，在这里补对应名字即可。
 awk '{
-	if ($0 ~ /^(luci-app-|luci-theme-|kmod-)/ ||
-	    $0 == "stuntman-client" || $0 == "easytier" ||
-	    $0 == "etherwake" ||
-	    $0 == "autocore-arm" || $0 == "autocore-x86") print $0
+	if ($0 ~ /^(luci-app-|luci-theme-|kmod-)/) print $0
 }' "$WORK/req" | sort -u > "$WORK/want"
 
 lost=0
