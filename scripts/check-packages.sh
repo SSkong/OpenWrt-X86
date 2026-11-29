@@ -121,7 +121,9 @@ awk '{
 	if ($0 ~ /^(luci-app-|luci-theme-|kmod-)/ ||
 	    $0 == "stuntman-client" || $0 == "easytier" ||
 	    $0 == "mihomo" || $0 == "rtp2httpd" || $0 == "zerotier" ||
-	    $0 == "mosdns" || $0 == "autocore-arm" || $0 == "autocore-x86") print $0
+	    $0 == "mosdns" || $0 == "smartdns" ||
+	    $0 == "dae" || $0 == "honk" ||
+	    $0 == "autocore-arm" || $0 == "autocore-x86") print $0
 }' "$WORK/req" | sort -u > "$WORK/want"
 
 lost=0

@@ -54,6 +54,11 @@ clone_all() {
 	clone_pkg luci-app-adguardhome-tk  w9315273/luci-app-adguardhome         main
 	clone_pkg mosdns                   sbwml/luci-app-mosdns                  v5       # mosdns + geo2txt + luci-app-mosdns
 	clone_pkg luci-app-oxidns          Arthur97172/luci-app-oxidns            main
+	# smartdns 用 pymumu 原版双仓：核心（含可选 smartdns-ui）+ LuCI 前端。
+	# feeds 自带的 smartdns 会被 dedupe 按同名删掉。
+	# 上游新版 Build/Compile 已写 CC="$(TARGET_CC)"，无需再加 ccache 引号修正。
+	clone_pkg smartdns                 pymumu/openwrt-smartdns                master   # 核心 + smartdns-ui
+	clone_pkg luci-app-smartdns        pymumu/luci-app-smartdns               master   # LuCI 前端
 
 	# --- 主题与主题配置（3 套主题，运行时只启用一套）---
 	clone_pkg luci-theme-aurora        eamonxg/luci-theme-aurora              master
@@ -65,8 +70,10 @@ clone_all() {
 	# --- 代理 / 穿透 / 组网 ---
 	# 这些套件都提供 mihomo 或占用 /usr/bin/mihomo，构建可同时通过，
 	# 但开机后会争抢 53 端口与 nft 规则，详见 base.config 的警示。
-	clone_pkg clashoo                  kenzok8/openwrt-clashoo                main     # clashoo + luci-app-clashoo
-	clone_pkg daede                    kenzok8/openwrt-daede                  main     # dae + daed + luci-app-daede + vmlinux-btf
+	# daeuniverse：monorepo，含 honk + dae 两个内核与 luci-app-daeuniverse 面板。
+	# honk/dae 的 BTF choice 默认都选 KERNEL_BTF（依赖 KERNEL_DEBUG_INFO_BTF），
+	# 内核侧配置见 base.config 的 BPF 一节；不用 vmlinux-btf，避免重编内核抽 BTF。
+	clone_pkg daeuniverse              QiuSimons/luci-app-daeuniverse         master   # honk + dae + luci-app-daeuniverse
 	clone_pkg easytier                 EasyTier/luci-app-easytier             main     # easytier + easytier-noweb + luci-app-easytier
 	clone_pkg nikki                    nikkinikki-org/OpenWrt-nikki           main     # nikki + luci-app-nikki + mihomo-alpha/-meta
 	clone_pkg openclash                vernesong/OpenClash                    master   # 包在子目录 luci-app-openclash/
@@ -186,9 +193,9 @@ patch_vendor() {
 swap_golang() {
 	step "阶段 3/4 替换 feeds 的 golang 为 sbwml 27.x"
 
-	# kenzok8/openwrt-daede 的 daed（wing 子模块）go.mod 要求 go >= 1.27，
-	# 而官方 25.12 的 golang 是 1.26.9，GOTOOLCHAIN=local 禁止自动下载，
-	# 结果编译到 daed 时报 "go.mod requires go >= 1.27.0" 失败。
+	# daeuniverse 的 dae 在无预编译 dae.bin 时会走源码编译（依赖 golang/host），
+	# 其 go.mod 要求 go >= 1.27，而官方 25.12 的 golang 是 1.26.9。
+	# 之前 kenzok8/openwrt-daede 的 daed 也是因此编译失败（go.mod requires go >= 1.27.0）。
 	# sbwml/packages_lang_golang 的 27.x 分支是 Go 1.27.4，满足要求。
 	# 这里必须 die 而不是 warn 回退：回退到 1.26.9 就等于白编三小时。
 	[ -d feeds/packages/lang/golang ] || die "feeds/packages/lang/golang 不存在，无法换源（daed 需要 Go 1.27）"
