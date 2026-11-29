@@ -78,6 +78,10 @@ clone_all() {
 	clone_pkg nikki                    nikkinikki-org/OpenWrt-nikki           main     # nikki + luci-app-nikki + mihomo-alpha/-meta
 	clone_pkg openclash                vernesong/OpenClash                    master   # 包在子目录 luci-app-openclash/
 	clone_pkg openwrt-passwall         Openwrt-Passwall/openwrt-passwall      main     # 包在子目录 luci-app-passwall/
+	# passwall 的核心依赖（chinadns-ng / dns2socks / tcping 等）在独立的
+	# openwrt-passwall-packages 仓库，不在 luci 前端仓库里。缺它会导致
+	# package/install 报 "unable to select packages: chinadns-ng (no such package)"。
+	clone_pkg passwall-pkgs            Openwrt-Passwall/openwrt-passwall-packages  main  # chinadns-ng + dns2socks + tcping + 可选组件
 	clone_pkg fchomo                   fcshark-org/openwrt-fchomo             master   sub  # mihomo + luci-app-fchomo；前端含 js-md5 子模块
 	clone_pkg zerotier-luci            rabbitrogi/luci-app-zerotier           main     # 核心 zerotier 用官方 feeds
 
@@ -221,6 +225,14 @@ swap_golang() {
 # ==============================================================================
 dedupe() {
 	step "阶段 4/4 与 custom 同名的 feeds 副本去重"
+
+	# passwall-pkgs 的 smartdns 与我们单独克隆的 pymumu/openwrt-smartdns 同源同版本
+	# （都是 PKG_NAME=smartdns），buildroot 会重复定义报错。删掉 passwall-pkgs 那份，
+	# 保留单独引入的（base.config 启用的是它）。
+	if [ -d package/custom/smartdns ] && [ -d package/custom/passwall-pkgs/smartdns ]; then
+		rm -rf package/custom/passwall-pkgs/smartdns
+		sub "移除 passwall-pkgs 中重复的 smartdns（保留单独引入的 pymumu 源）"
+	fi
 
 	# 取全部 custom 包的 PKG_NAME，根 Makefile 无 PKG_NAME 者按目录名回退。
 	hb_names="$(mktemp)" || die "mktemp 失败"
