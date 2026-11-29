@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # 第三方软件包引入 —— 全部克隆到 package/custom/<名称>
 #
-# 顺序：clone_all → patch_vendor → dedupe（dedupe 必须最后）
+# 顺序：clone_all → patch_vendor → swap_golang → dedupe（dedupe 必须最后）
 #   clone_all    幂等克隆；网络抖动重试 3 次，阶段末汇总失败项
 #   patch_vendor 对需要修正的上游包做断言式修正（改完必须验到，否则 die）
+#   swap_golang  把 feeds 的 golang 换成 sbwml 27.x（Go 1.27.4）——daed 的 go.mod
+#                要求 >= 1.27，官方 25.12 的 1.26.9 编不过；换源失败直接 die
 #   dedupe       删除 feeds 里与 custom 同名的副本，避免重复定义
+#                注意：swap_golang 会跑 feeds install -a 重建链接，所以 dedupe 必须在它之后
 #
 # 目录名必须等于 PKG_NAME（根 Makefile 无 PKG_NAME 时按目录名回退）。
 # 主题 / LuCI 应用多属后者，因此克隆目录名不可随意改动。
@@ -42,7 +45,7 @@ clone_pkg() {
 # 阶段 1/3：克隆第三方上游源
 # ==============================================================================
 clone_all() {
-	step "阶段 1/3 克隆第三方上游源"
+	step "阶段 1/4 克隆第三方上游源"
 	ensure_dir package/custom
 
 	# --- DNS / 广告过滤 ---
@@ -105,7 +108,7 @@ clone_all() {
 # 阶段 2/3：给上游包打本地修正（改完必须验到，否则直接退出）
 # ==============================================================================
 patch_vendor() {
-	step "阶段 2/3 上游包本地修正"
+	step "阶段 2/4 上游包本地修正"
 
 	# ---------- wolmon 相对 include 修正（克隆布局下 ../../luci.mk 指向错误）----------
 	WOLMON_MK="package/custom/wolmon/src/luci-app-wolmon/Makefile"
@@ -178,10 +181,39 @@ patch_vendor() {
 }
 
 # ==============================================================================
-# 阶段 3/3：去重（必须最后一步）
+# 阶段 3/4：替换 feeds 的 golang（daed 要求 Go >= 1.27）
+# ==============================================================================
+swap_golang() {
+	step "阶段 3/4 替换 feeds 的 golang 为 sbwml 27.x"
+
+	# kenzok8/openwrt-daede 的 daed（wing 子模块）go.mod 要求 go >= 1.27，
+	# 而官方 25.12 的 golang 是 1.26.9，GOTOOLCHAIN=local 禁止自动下载，
+	# 结果编译到 daed 时报 "go.mod requires go >= 1.27.0" 失败。
+	# sbwml/packages_lang_golang 的 27.x 分支是 Go 1.27.4，满足要求。
+	# 这里必须 die 而不是 warn 回退：回退到 1.26.9 就等于白编三小时。
+	[ -d feeds/packages/lang/golang ] || die "feeds/packages/lang/golang 不存在，无法换源（daed 需要 Go 1.27）"
+	rm -rf feeds/packages/lang/golang
+	git clone -q --depth 1 -b 27.x https://github.com/sbwml/packages_lang_golang \
+		feeds/packages/lang/golang || die "golang 27.x 换源失败（daed 需要 Go 1.27，不能回退）"
+
+	# 换源后再验一次版本：上游分支若改了版本号，这里能提前拦住
+	GO_MK="feeds/packages/lang/golang/golang/Makefile"
+	[ -f "$GO_MK" ] || die "golang 换源后找不到 $GO_MK"
+	grep -qE '^GO_VERSION_MAJOR_MINOR:=1\.27' "$GO_MK" ||
+		die "golang 换源后版本不是 1.27（daed 需要 >= 1.27），请检查 sbwml 27.x 分支"
+
+	# lang/golang 目录重建后，feeds install -a 建的符号链接全部悬空，需重建；
+	# 这一步也会重建 package/feeds，所以 dedupe 必须在它之后。
+	./scripts/feeds install -a >/dev/null 2>&1 ||
+		die "golang 换源后 feeds install -a 失败，链接可能未全部重建"
+	sub "golang 已切换为 sbwml 27.x（Go 1.27.4）并重建 feeds 链接"
+}
+
+# ==============================================================================
+# 阶段 4/4：去重（必须最后一步）
 # ==============================================================================
 dedupe() {
-	step "阶段 3/3 与 custom 同名的 feeds 副本去重"
+	step "阶段 4/4 与 custom 同名的 feeds 副本去重"
 
 	# 取全部 custom 包的 PKG_NAME，根 Makefile 无 PKG_NAME 者按目录名回退。
 	hb_names="$(mktemp)" || die "mktemp 失败"
@@ -213,6 +245,7 @@ dedupe() {
 
 clone_all
 patch_vendor
+swap_golang
 dedupe
 
 step "自定义包目录："
