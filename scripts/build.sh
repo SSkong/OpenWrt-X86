@@ -128,8 +128,25 @@ if [ -n "$sub_dir" ]; then
 		[ "$rc" -eq 2 ] && continue	# 没这个目标，换下一个
 		[ "$rc" -eq 0 ] || break	# 拿到真实报错
 	done
+elif grep -q 'make\[2\] package/install' "$BUILD_LOG"; then
+	# 失败发生在 package/install（打包安装）而不是某个包的 compile：
+	# make 在这段把子 make 的输出全吞了，日志里只剩
+	#   make[2] package/install
+	#   make -r world: build failed
+	# 既没有 'ERROR: <子目录> failed to build' 也没有具体报错（第五轮 H68K/BPI-R4
+	# 就是这样：诊断包 build-tail.log 只有 make[3] 列表，retry-tail.log 为空）。
+	# 这里显式单线程重跑 package/install：此时所有包都已编译完、stamp 都在，
+	# 只会重走打包安装逻辑，几分钟内就能拿到真实报错。
+	warn "日志显示失败在 package/install 阶段，单线程重跑该目标以拿到完整报错"
+	step "重跑 package/install"
+	retry_once make -j1 V=s package/install
+elif grep -q 'make[2] package/compile' "$BUILD_LOG"; then
+	# 其它没有子目录标记的 package 阶段失败：同样只重跑该阶段，不做全量重跑
+	warn "日志显示失败在 package/compile 阶段，单线程重跑该目标"
+	step "重跑 package/compile"
+	retry_once make -j1 V=s package/compile
 else
-	warn "日志里没有 'ERROR: <子目录> failed to build'，无法定位失败点"
+	warn "日志里没有 'ERROR: <子目录> failed to build'，也没有可识别的 package 阶段"
 	cat <<'EOM'
 不做整体单线程重跑：OpenWrt 全量单线程要数小时，必然先撞上 3600 秒 timeout，
 60 分钟后被杀且拿不到任何新信息（这正是 rust [host] 那次丢掉原始报错的原因）。
