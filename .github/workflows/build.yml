@@ -71,9 +71,91 @@ jobs:
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
 
+  # 按上游 QiuSimons/luci-app-daeuniverse 的 CI 方式，先交叉编译好 honk-core /
+  # dae 二进制，再交给 build job 放进 package/custom/daeuniverse/*/files/。
+  # 这样包的 build_honk_core.sh / build_dae_core.sh 走 --if-needed 的「复用预编译」
+  # 分支，不需要在 OpenWrt 构建环境里装 zig / cargo / bpf-linker。
+  # 上游仓库本身不提供 honk/files/ 和 dae/files/，所以这一步是必须的。
+  prebuild:
+    name: 预编译 honk/dae 内核
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # 该仓的 Makefile 与 build_*_core.sh 都钉死了同一版本，跟着 master 走即可。
+      # X86 仓编 x86_64，ARM 两仓编 aarch64_generic；两个 ARM 设备的产物通用。
+      CORE_ARCH: x86_64
+    steps:
+      - name: 检出 daeuniverse 源码
+        uses: actions/checkout@v7
+        with:
+          repository: QiuSimons/luci-app-daeuniverse
+          ref: master
+          path: daeuniverse
+
+      - name: 设置 Go（dae 用）
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: 解析 honk 工具链版本并安装 bpf-linker
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends \
+            clang llvm libbpf-dev cmake libclang-dev zstd file
+          cd daeuniverse
+          # honk_toolchain.sh 只输出变量，不安装工具；按它的 pins 装 bpf-linker
+          ./honk/honk_toolchain.sh | tee "$RUNNER_TEMP/honk-toolchain.env"
+          . "$RUNNER_TEMP/honk-toolchain.env"
+          echo "zig 版本: ${ZIG_VERSION}"
+          curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256} /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          sudo tar --zstd -xf /tmp/bpf-linker.tar.zst -C /usr/local/bin
+          bpf-linker --version
+
+      - name: 安装 zig（honk 用）
+        uses: mlugg/setup-zig@v2
+        with:
+          version: latest
+
+      - name: 编译 honk-core
+        run: |
+          set -euo pipefail
+          cd daeuniverse
+          zig version
+          ./honk/build_honk_core.sh "$CORE_ARCH" honk/files/honk-core.bin
+
+      - name: 编译 dae
+        run: |
+          set -euo pipefail
+          cd daeuniverse
+          ./dae/build_dae_core.sh "$CORE_ARCH" dae/files/dae.bin
+
+      - name: 整理上传产物
+        run: |
+          set -euo pipefail
+          mkdir -p cores/honk/files cores/dae/files
+          cp daeuniverse/honk/files/honk-core.bin cores/honk/files/
+          cp daeuniverse/dae/files/dae.bin cores/dae/files/
+          # 不带 .stamp：build_*_core.sh 见到无 stamp 的二进制会直接复用，不会重编
+          ls -lh cores/honk/files/honk-core.bin cores/dae/files/dae.bin
+
+      - name: 上传内核二进制
+        uses: actions/upload-artifact@v7
+        with:
+          name: daeuniverse-cores
+          path: cores/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   build:
     name: Build X86
-    needs: setup
+    needs: [setup, prebuild]
     runs-on: ubuntu-24.04
     # 355 而不是 350：首轮 ccache 未命中时，写缓存本身会把编译拖慢 3~8%，
     # 最长的一轮已接近 320 分钟，这点余量是留给慢轮的（GitHub 硬上限 360）。
@@ -162,6 +244,21 @@ jobs:
 
       - name: 引入第三方软件包
         run: bash scripts/fetch-packages.sh openwrt
+
+      # 把 prebuild job 编好的内核二进制放进包目录。必须晚于 fetch-packages
+      # （它负责克隆 daeuniverse），早于编译。二进制不带 .stamp，
+      # build_honk_core.sh / build_dae_core.sh 的 --if-needed 会直接复用。
+      - name: 放入预编译内核
+        uses: actions/download-artifact@v8
+        with:
+          name: daeuniverse-cores
+          path: openwrt/package/custom/daeuniverse
+
+      - name: 校验预编译内核
+        run: |
+          set -euo pipefail
+          ls -lh openwrt/package/custom/daeuniverse/honk/files/honk-core.bin
+          ls -lh openwrt/package/custom/daeuniverse/dae/files/dae.bin
 
       - name: SONiC fullcone NAT 补丁
         # 必须晚于 feeds install（LuCI 补丁要落到 feeds/luci/applications/luci-app-firewall/），

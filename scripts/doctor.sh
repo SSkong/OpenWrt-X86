@@ -56,9 +56,15 @@ if grep -qE '^CONFIG_CCACHE=y' "$CONFIG_DIR/base.config"; then
 
 	# 只在 apt 安装块里找：整个文件搜会被 run 块里的提示文案（"已清理 … 的旧
 	# ccache 条目"）蒙过去，这种"关键词恰好出现在别处"的假阴性比不检查更糟。
-	# apt 命令是续行写法，从 install 那行起，读到不以 \ 结尾的行为止。
-	apt_block="$(awk '/apt-get .*install/{f=1} f{print} f&&!/\\[[:space:]]*$/{exit}' "$WF")"
-	grep -qE 'ccache' <<<"$apt_block" \
+	# build.yml 现在有多个 apt 块（build job 与 prebuild job 各一个），逐个检查，
+	# 只要有一个装了 ccache 即可。apt 命令是续行写法，从 install 那行起读到
+	# 不以 \ 结尾的行为止。
+	apt_blocks="$(awk '
+		/apt-get .*install/{ if (f) print "---"; f=1 }
+		f{ print }
+		f && !/\\[[:space:]]*$/{ f=0 }
+	' "$WF")"
+	grep -qE 'ccache' <<<"$apt_blocks" \
 		|| die "base.config 开了 ccache，但 build.yml 的 apt 安装块里没有 ccache"
 
 	# 上限不在这里写死，从 workflow 读，避免两处漂移
