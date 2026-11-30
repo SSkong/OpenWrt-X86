@@ -546,10 +546,13 @@ jobs:
         uses: actions/checkout@v7
 
       - name: 下载构建产物
+        # 必须点名下载：merge-multiple 会把整个 run 的所有 artifact 都拉进来，
+        # 其中 prebuild 的 daeuniverse-cores 是 honk/ 与 dae/ 两个目录，
+        # 随后 gh release upload 会把目录当资产，报 "read dist/honk: is a directory"。
         uses: actions/download-artifact@v8
         with:
+          name: openwrt-x86-${{ needs.setup.outputs.version }}
           path: dist
-          merge-multiple: true
 
       - name: 列出待发布文件
         run: ls -lh dist

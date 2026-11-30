@@ -78,9 +78,12 @@ PY
 	sub "Release $TAG 已创建（tag 由 GitHub 自动生成）"
 fi
 
-step "上传 $count 个文件"
+# 只传普通文件。目录（比如 artifact 带进来的子目录）交给 gh 会报
+# "read <path>: is a directory"，一条就把整个发布打成失败。
+mapfile -t files < <(find "$DIST" -maxdepth 1 -type f | sort)
+step "上传 ${#files[@]} 个文件"
 # --clobber：同名资产直接覆盖
-gh release upload "$TAG" "$DIST"/* --clobber >/dev/null ||
+gh release upload "$TAG" "${files[@]}" --clobber >/dev/null ||
 	die "上传资产到 $TAG 失败"
 
 # 校验：Release 必须真的存在且资产数对得上。不能像以前那样失败也返回 0。
