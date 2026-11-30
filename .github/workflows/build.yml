@@ -98,6 +98,16 @@ jobs:
           go-version: '1.26.x'
           cache: false
 
+      - name: 恢复 prebuild 的 Go 缓存
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: x86-goprebuild-${{ github.run_id }}
+          restore-keys: |
+            x86-goprebuild-
+
       - name: 解析 honk 工具链版本并安装 bpf-linker
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -152,6 +162,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+      - name: 保存 prebuild 的 Go 缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: x86-goprebuild-${{ github.run_id }}
 
   build:
     name: Build X86
@@ -273,33 +293,30 @@ jobs:
           cp .config .config.requested
           make defconfig
 
+      # 用 restore + 显式 save 而不是 cache@v6：cache@v6 的 key 不带 run_id，
+      # GitHub 不允许覆盖同名 key，结果只有第一轮能存进去（实测 X86/H68K 从来
+      # 没命中过）。改成带 run_id 的 key + 前缀 restore，每轮都能存新、读旧。
+      # 用 restore + 显式 save 而不是 cache@v6：cache@v6 的 key 不带 run_id，
+      # GitHub 不允许覆盖同名 key，结果只有第一轮能存进去（实测 X86/H68K 从来
+      # 没命中过）。改成带 run_id 的 key + 前缀 restore，每轮都能存新、读旧。
       - name: 恢复编译缓存
         id: cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: |
             openwrt/staging_dir/host*
             openwrt/staging_dir/tool*
-          key: x86-${{ env.SRC_HASH }}
+          key: x86-${{ env.SRC_HASH }}-${{ github.run_id }}
           restore-keys: |
+            x86-${{ env.SRC_HASH }}-
             x86-
 
       - name: 恢复 host 工具 stamp
         id: hstamp
         uses: actions/cache/restore@v6
         with:
-          # host 工具的 stamp 不在 staging_dir 里。include/host-build.mk 把
-          #   HOST_STAMP_PREPARED   = $(HOST_BUILD_DIR)/.prepared<md5>
-          #   HOST_STAMP_CONFIGURED = $(HOST_BUILD_DIR)/.configured
-          #   HOST_STAMP_BUILT      = $(HOST_BUILD_DIR)/.built
-          # 三个都放在 build_dir/host/<包>/，只有 .installed 落在
-          # staging_dir/host/stamp/。所以只缓存 staging_dir 时，make 看到的是
-          # 「装好了、但没编过」，tools/ 会整段重编 —— 实测 21 分钟，cmake 一个
-          # 就占 6.8 分钟。工具链 gcc/binutils 不受影响（日志里没有 toolchain
-          # 编译段，它走的是 staging 里的 stamp）。
-          # 这里只补 stamp 文件本身，不缓存整个 build_dir：体积可忽略，而且
-          # .prepared 文件名里带着源码依赖的 md5，改了工具源码时名字对不上，
-          # 会自动重编，不会拿旧 stamp 蒙混。
+          # host 工具的 stamp 不在 staging_dir 里，而在 build_dir/host/<包>/。
+          # 只缓存 staging_dir 时 make 看到「装好了、但没编过」，tools/ 会整段重编。
           path: |
             openwrt/build_dir/host/*/.prepared*
             openwrt/build_dir/host/*/.configured*
@@ -308,12 +325,24 @@ jobs:
           restore-keys: |
             x86-hstamp-${{ env.SRC_HASH }}-
 
+      # Go 包（daed / nikki / passwall / fchomo / xray 等）冷构建都要重编，
+      # GOCACHE 存编译对象、GOMODCACHE 存下载模块，按源码 hash 分 key。
+      - name: 恢复 Go 缓存
+        id: gocache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            openwrt/tmp/go-build
+            openwrt/dl/go-mod-cache
+          key: x86-gocache-${{ env.SRC_HASH }}-${{ github.run_id }}
+          restore-keys: |
+            x86-gocache-${{ env.SRC_HASH }}-
+            x86-gocache-
+
       - name: 激活缓存的工具链
         # 缓存恢复后必须刷新 stamp 时间戳，否则 make 认为 host/工具链未安装而重编
-        if: steps.cache.outputs.cache-hit == 'true'
+        if: steps.cache.outputs.cache-matched-key != ''
         run: |
-          # 别写成嵌套 `find ... -exec find {} ... -exec touch {} + \;`：-exec ... + 只允许
-          # 一个 {}，GNU find 会直接报错并返回 1
           find openwrt/staging_dir -type f -path "*/stamp/*" -not -path "*target*" -exec touch {} +
           echo "工具链缓存已激活"
 
@@ -446,11 +475,11 @@ jobs:
         run: |
           # 前缀同时匹配 ccache 与 hstamp：两者 key 都带 run_id，不自清会一路累加。
           gh api --paginate "repos/${{ github.repository }}/actions/caches?per_page=100" \
-            --jq '.actions_caches[] | select(.key | startswith("x86-ccache-") or startswith("x86-hstamp-")) | .id' \
+            --jq '.actions_caches[] | select(.key | startswith("x86-ccache-") or startswith("x86-hstamp-") or startswith("x86-toolchain-") or startswith("x86-gocache-") or startswith("x86-gomod-") or startswith("setup-zig-")) | .id' \
             2>/dev/null | while read -r id; do
               [ -n "$id" ] && gh api -X DELETE "repos/${{ github.repository }}/actions/caches/$id" >/dev/null 2>&1 || true
             done || true
-          echo "已清理 x86 的旧 ccache / hstamp 条目"
+          echo "已清理 x86 的旧缓存条目（ccache/hstamp/toolchain/gocache/gomod + setup-zig）"
 
       # 失败时也保存：半份缓存下轮还能命中一半，比从零开始强。
       - name: 保存 ccache
@@ -472,6 +501,26 @@ jobs:
             openwrt/build_dir/host/*/.configured*
             openwrt/build_dir/host/*/.built*
           key: x86-hstamp-${{ env.SRC_HASH }}-${{ github.run_id }}
+
+      - name: 保存编译缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            openwrt/staging_dir/host*
+            openwrt/staging_dir/tool*
+          key: x86-toolchain-${{ env.SRC_HASH }}-${{ github.run_id }}
+
+      - name: 保存 Go 缓存
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            openwrt/tmp/go-build
+            openwrt/dl/go-mod-cache
+          key: x86-gocache-${{ env.SRC_HASH }}-${{ github.run_id }}
 
   # 发布单独成一个 job：构建与发布解耦，构建失败时不会误发产物。
   #
@@ -517,3 +566,5 @@ jobs:
             "v${{ needs.setup.outputs.version }}" \
             "${{ needs.setup.outputs.version }}" \
             dist
+
+      # host/toolchain 显式保存：key 带 run_id，每轮都能写入新缓存
