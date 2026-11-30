@@ -92,10 +92,13 @@ jobs:
           ref: master
           path: daeuniverse
 
+      # dae 的 go.mod 已提到 go >= 1.27.4（之前是 1.27.0），
+      # 而 runner 预设 GOTOOLCHAIN=local 禁止自动下载，所以这里直接装 1.27.x，
+      # 并在编译步骤显式给 GOTOOLCHAIN=auto 兜底。
       - name: 设置 Go（dae 用）
         uses: actions/setup-go@v6
         with:
-          go-version: '1.26.x'
+          go-version: '1.27.x'
           cache: false
 
       - name: 恢复 prebuild 的 Go 缓存
@@ -140,6 +143,8 @@ jobs:
           ./honk/build_honk_core.sh "$CORE_ARCH" honk/files/honk-core.bin
 
       - name: 编译 dae
+        env:
+          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
           cd daeuniverse
