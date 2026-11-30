@@ -81,7 +81,12 @@ clone_all() {
 	# passwall 的核心依赖（chinadns-ng / dns2socks / tcping 等）在独立的
 	# openwrt-passwall-packages 仓库，不在 luci 前端仓库里。缺它会导致
 	# package/install 报 "unable to select packages: chinadns-ng (no such package)"。
-	clone_pkg passwall-pkgs            Openwrt-Passwall/openwrt-passwall-packages  main  # chinadns-ng + dns2socks + tcping + 可选组件
+	clone_pkg passwall-pkgs            Openwrt-Passwall/openwrt-passwall-packages  main  # chinadns-ng + dns2socks + tcping + sing-box + 可选组件
+	# homeproxy（immortalwrt 原版，单包仓）：DEPENDS 为 +sing-box +firewall4
+	# +kmod-nft-tproxy +ucode-mod-digest。sing-box 不引官方 feeds 的那份，直接用
+	# passwall-pkgs 自带的 1.14.6（clash_api / quic / utls / gvisor 默认全开），
+	# feeds 里的同名副本由 dedupe 按 PKG_NAME=sing-box 删除。
+	clone_pkg luci-app-homeproxy       immortalwrt/homeproxy                  master   # 根 Makefile 已写 PKG_NAME=luci-app-homeproxy
 	clone_pkg fchomo                   fcshark-org/openwrt-fchomo             master   sub  # mihomo + luci-app-fchomo；前端含 js-md5 子模块
 	clone_pkg zerotier-luci            rabbitrogi/luci-app-zerotier           main     # 核心 zerotier 用官方 feeds
 
