@@ -64,13 +64,24 @@ resources() {
 
 heartbeat_start
 
+# 给编译自身加 timeout，而不是等 GitHub 的 job-level timeout 强杀：
+# job 被强杀时 fail-fast，后面的「上传失败诊断包」「保存 ccache」等 if: always()
+# 步骤可能来不及跑，日志 blob 也会失效（第七轮 X86 就是这样：跑了 5h54m 撞上
+# 355 分钟上限，step 停在 in_progress、没有诊断包、日志取不回来）。
+# 320 分钟退出，给 job 留 ~35 分钟做诊断上传与缓存保存；下轮 ccache 命中率
+# 97%+，能接着编而不是从头来。可用 BUILD_TIMEOUT_MIN 覆盖。
+BUILD_TIMEOUT_MIN="${BUILD_TIMEOUT_MIN:-320}"
 # pipefail 已在文件头打开：不加它，tee 会把 make 的失败吞掉
-if make -j$(( $(nproc) + 1 )) 2>&1 | tee "$BUILD_LOG"; then
+if timeout $(( BUILD_TIMEOUT_MIN * 60 )) make -j$(( $(nproc) + 1 )) 2>&1 | tee "$BUILD_LOG"; then
 	heartbeat_stop
 	step "编译完成"
 	exit 0
 fi
 heartbeat_stop
+# timeout 的退出码是 124：主动告知是超时而非编译错误，便于日志排查
+if [ "${PIPESTATUS[0]}" -eq 124 ]; then
+	warn "编译达到 ${BUILD_TIMEOUT_MIN} 分钟上限，主动退出以保存诊断包与 ccache"
+fi
 
 warn "并行编译失败，单线程重跑失败子目录以拿到完整报错"
 resources
