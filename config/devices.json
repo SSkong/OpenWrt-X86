@@ -1,0 +1,8 @@
+[
+  {
+    "name": "x86",
+    "label": "X86",
+    "target": "x86/64",
+    "profile": "generic"
+  }
+]
